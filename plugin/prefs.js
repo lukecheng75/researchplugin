@@ -1,12 +1,8 @@
 /* global pref */
-pref("extensions.geminiSync.apiKeyEncrypted", "");
-pref("extensions.geminiSync.storeDisplayName", "Zotero Library");
-pref("extensions.geminiSync.wholeLibrary", false);
-pref("extensions.geminiSync.autoSync", true);
-pref("extensions.geminiSync.removeDeleted", true);
-pref("extensions.geminiSync.updateMetadata", false);
+pref("extensions.geminiNotebookSync.wholeLibrary", false);
+pref("extensions.geminiNotebookSync.wholeLibraryNotebook", "");
+pref("extensions.geminiNotebookSync.autoSync", true);
+pref("extensions.geminiNotebookSync.removeDeleted", true);
 
-// Advanced; not shown in the settings pane
-pref("extensions.geminiSync.apiBase", "https://generativelanguage.googleapis.com");
-pref("extensions.geminiSync.retryDelay", 4000);
-pref("extensions.geminiSync.pollInterval", 3000);
+// Advanced; not shown in the settings pane. Empty means look in the usual places.
+pref("extensions.geminiNotebookSync.nlmPath", "");

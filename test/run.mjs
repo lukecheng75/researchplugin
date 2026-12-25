@@ -1,16 +1,16 @@
 // Installs the built .xpi into a separate, headless Zotero with a temporary
-// profile and library, and runs test/harness against a mock Gemini server.
+// profile and library, and runs test/harness with a fake `nlm` tool.
 // Usage: node test/run.mjs [path to the Zotero executable]
+// Set GS_REAL=1 to also list your notebooks through the real tool (read-only).
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { startMock } from "./mock-gemini.mjs";
 
 const here = import.meta.dirname;
 const zotero = process.argv[2] || "/Applications/Zotero.app/Contents/MacOS/zotero";
 const xpi = execFileSync(path.join(here, "../build.sh"), { encoding: "utf8" }).trim();
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-sync-test-"));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-notebook-test-"));
 const profile = path.join(tmp, "profile"), data = path.join(tmp, "data"), files = path.join(tmp, "files");
 for (let d of [path.join(profile, "extensions"), data, files]) fs.mkdirSync(d, { recursive: true });
 fs.writeFileSync(path.join(profile, "extensions", "gemini-sync-tests@local"), path.join(here, "harness"));
@@ -23,16 +23,25 @@ const prefs = {
 };
 fs.writeFileSync(path.join(profile, "user.js"), Object.entries(prefs).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});`).join("\n"));
 
-const { server, port } = await startMock();
+const account = path.join(tmp, "account.json");
+fs.writeFileSync(account, JSON.stringify({
+	n: 0, log: [], inject: [], signedOut: false,
+	notebooks: [
+		{ id: "A", title: "Thesis", sources: [] },
+		{ id: "B", title: "Reading list", sources: [{ id: "mine", title: "My own upload.pdf", status: 2 }] }
+	]
+}));
+// Zotero's minimal PATH would not find Node, so give the fake tool its full path
+const nlm = path.join(tmp, "nlm");
+fs.writeFileSync(nlm, `#!/bin/sh\nexec "${process.execPath}" "${path.join(here, "fake-nlm.mjs")}" "$@"\n`, { mode: 0o755 });
 const out = path.join(tmp, "results.json");
 const child = spawn(zotero, ["--headless", "-no-remote", "-profile", profile, "-ZoteroDebugText"], {
-	env: { ...process.env, GS_BASE: `http://127.0.0.1:${port}`, GS_DIR: files, GS_OUT: out, GS_XPI: xpi, MOZ_HEADLESS: "1" },
+	env: { ...process.env, GS_NLM: nlm, FAKE_NLM_STATE: account, GS_DIR: files, GS_OUT: out, GS_XPI: xpi, MOZ_HEADLESS: "1" },
 	stdio: ["ignore", fs.openSync(path.join(tmp, "zotero.log"), "w"), "inherit"].map((s, i) => i === 2 ? "ignore" : s)
 });
 const timer = setTimeout(() => child.kill(), 50000);
 await new Promise(r => child.on("exit", r));
 clearTimeout(timer);
-server.close(); server.closeAllConnections();
 
 console.log("Logs:", tmp);
 if (!fs.existsSync(out)) { console.error("Zotero exited without results"); process.exit(1); }

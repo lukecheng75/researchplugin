@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
-  "name": "Gemini Sync",
-  "version": "0.1.0",
-  "description": "One-way sync of PDFs from Zotero to a Gemini File Search store.",
+  "name": "Gemini Notebook Sync",
+  "version": "0.2.0",
+  "description": "One-way sync of PDFs from Zotero to a personal Gemini Notebook.",
   "icons": { "48": "icon.svg", "96": "icon.svg" },
   "applications": {
     "zotero": {

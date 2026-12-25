@@ -1,38 +1,34 @@
-<vbox id="gemini-sync-prefs">
+<vbox id="gemini-notebook-sync-prefs">
 	<groupbox>
 		<label><html:h2>Connection</html:h2></label>
-		<html:label for="gemini-sync-key">Gemini API key</html:label>
+		<description>Uses the unofficial nlm tool and the Google account it is signed in to. To sign in, run “nlm login” in Terminal.</description>
 		<hbox align="center">
-			<html:input id="gemini-sync-key" type="password" autocomplete="off" style="flex: 1"/>
-			<button id="gemini-sync-save-key" label="Save and Test"/>
-		</hbox>
-		<description>Create a key at aistudio.google.com. It is encrypted on this computer and sent only to Google.</description>
-		<description id="gemini-sync-key-status" role="status"/>
-	</groupbox>
-
-	<groupbox>
-		<label><html:h2>Gemini store</html:h2></label>
-		<html:label for="gemini-sync-store-name">Store name</html:label>
-		<html:input id="gemini-sync-store-name" type="text" preference="extensions.geminiSync.storeDisplayName"/>
-		<html:label for="gemini-sync-store-id">Store ID, for use in Gemini API calls</html:label>
-		<hbox align="center">
-			<html:input id="gemini-sync-store-id" type="text" readonly="readonly" style="flex: 1"/>
-			<button id="gemini-sync-disconnect" label="Disconnect Store"/>
+			<button id="gns-refresh" label="Check Connection"/>
+			<description id="gns-connection" role="status" flex="1"/>
 		</hbox>
 	</groupbox>
 
 	<groupbox>
 		<label><html:h2>What to sync</html:h2></label>
-		<description>Right-click a collection or item in Zotero to choose it, or sync everything:</description>
-		<checkbox label="Sync every PDF in My Library" preference="extensions.geminiSync.wholeLibrary"/>
-		<checkbox label="Sync automatically when the library changes" preference="extensions.geminiSync.autoSync"/>
-		<checkbox label="Remove PDFs from Gemini when they are deleted or no longer selected" preference="extensions.geminiSync.removeDeleted"/>
-		<checkbox label="Upload again when title, authors or tags change (Google charges for each indexing)" preference="extensions.geminiSync.updateMetadata"/>
+		<description>Right-click a collection or item in Zotero and pick a notebook. Currently synced:</description>
+		<html:ul id="gns-selection" style="margin: 4px 0; padding-inline-start: 24px"/>
+		<checkbox id="gns-whole-library" label="Also sync every PDF in My Library to this notebook:" preference="extensions.geminiNotebookSync.wholeLibrary"/>
+		<hbox align="center" style="margin-inline-start: 24px">
+			<menulist id="gns-notebook" aria-label="Notebook for My Library" flex="1"><menupopup/></menulist>
+			<button id="gns-new" label="New Notebook…"/>
+		</hbox>
+		<description>Google limits how many sources a notebook can hold, so collections usually work better than a whole library.</description>
+	</groupbox>
+
+	<groupbox>
+		<label><html:h2>Options</html:h2></label>
+		<checkbox label="Sync automatically when the library changes" preference="extensions.geminiNotebookSync.autoSync"/>
+		<checkbox label="Remove PDFs from the notebook when they are deleted or no longer selected" preference="extensions.geminiNotebookSync.removeDeleted"/>
 	</groupbox>
 
 	<groupbox>
 		<label><html:h2>Status</html:h2></label>
-		<description id="gemini-sync-status" role="status"/>
-		<hbox><button id="gemini-sync-now" label="Sync Now"/></hbox>
+		<description id="gns-status" role="status"/>
+		<hbox><button id="gns-now" label="Sync Now"/></hbox>
 	</groupbox>
 </vbox>

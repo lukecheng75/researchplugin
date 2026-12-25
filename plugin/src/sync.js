@@ -1,20 +1,26 @@
-/* global Zotero, IOUtils, PathUtils, GeminiClient, GeminiError, setTimeout, clearTimeout */
-/* exported GeminiSync */
+/* global Zotero, IOUtils, PathUtils, NotebookClient, NotebookError, setTimeout, clearTimeout */
+/* exported NotebookSync */
 
 /**
- * One-way sync: Zotero -> Gemini File Search store.
+ * One-way sync: Zotero -> Gemini Notebook.
  *
- * Each run works out which PDFs *should* be in Gemini, compares that with the
- * record of what was uploaded, then uploads or deletes the difference. Nothing
- * in Zotero is ever modified.
+ * Each run works out which PDFs *should* be in which notebook, compares that
+ * with the record of what was uploaded, then uploads or deletes the difference.
+ * Nothing in Zotero is ever modified.
+ *
+ * Records are stored under "<notebook ID>|<PDF ID>", because one PDF can be in
+ * several notebooks. A PDF ID is "user/KEY" or "group123/KEY".
  */
-var GeminiSync = {
-	PREF: "extensions.geminiSync.",
-	MAX_FILE_SIZE: 100 * 1024 * 1024,
+var NotebookSync = {
+	PREF: "extensions.geminiNotebookSync.",
+	MAX_FILE_SIZE: 200 * 1024 * 1024,
 	// More removals than this need the user's confirmation
 	MAX_UNCONFIRMED_DELETES: 25,
-	CONCURRENCY: 3,
+	// Likely a full notebook or a service problem, so do not keep trying
+	MAX_CONSECUTIVE_FAILURES: 3,
 	AUTO_DELAY: 30000,
+	PROCESSING_POLL: 5000,
+	PROCESSING_WAIT: 90000,
 
 	status: "Not synced yet",
 	running: null,
@@ -24,12 +30,12 @@ var GeminiSync = {
 	// ---- Lifecycle ----
 
 	async init() {
-		this._statePath = PathUtils.join(Zotero.DataDirectory.dir, "gemini-sync.json");
+		this._statePath = PathUtils.join(Zotero.DataDirectory.dir, "gemini-notebook-sync.json");
 		await this._loadState();
 		this._notifierID = Zotero.Notifier.registerObserver(
 			{ notify: (event, type) => this._onNotify(event, type) },
 			["item", "collection", "collection-item", "trash", "file"],
-			"geminiSync"
+			"geminiNotebookSync"
 		);
 		this.scheduleAuto(60000);
 	},
@@ -38,7 +44,7 @@ var GeminiSync = {
 		this._stopped = true;
 		clearTimeout(this._timer);
 		if (this._notifierID) Zotero.Notifier.unregisterObserver(this._notifierID);
-		this._client?.cancel();
+		await this._client?.cancel();
 		await this.running?.catch(() => {});
 	},
 
@@ -50,43 +56,23 @@ var GeminiSync = {
 		return Zotero.Prefs.set(this.PREF + name, value, true);
 	},
 
-	// ---- API key (encrypted with the operating system's key store) ----
-
-	hasKey() {
-		return !!this.getPref("apiKeyEncrypted");
-	},
-
-	async setKey(key) {
-		key = key.trim();
-		this.setPref("apiKeyEncrypted", key ? await Zotero.OSKeyStore.encrypt(key) : "");
-	},
-
 	async _makeClient() {
-		let stored = this.getPref("apiKeyEncrypted");
-		if (!stored) {
-			throw new GeminiError("Add your Gemini API key in Settings → Gemini Sync first", { fatal: true });
-		}
-		return new GeminiClient({
-			apiKey: await Zotero.OSKeyStore.decrypt(stored),
-			baseURL: this.getPref("apiBase"),
-			retryDelay: this.getPref("retryDelay"),
-			pollInterval: this.getPref("pollInterval")
-		});
-	},
-
-	/** Check the key by looking for the store. Does not create anything. */
-	async testConnection() {
-		let client = await this._makeClient();
-		let store = await client.findStore(this.getPref("storeDisplayName"));
-		return store
-			? `Connected. Store found: ${store.name}`
-			: "Connected. The store will be created on the first sync.";
+		return new NotebookClient(await NotebookClient.findCommand(this.getPref("nlmPath")));
 	},
 
 	// ---- State ----
 
 	async _loadState() {
-		let empty = { version: 1, storeName: "", docs: {}, failed: {}, stale: [], pinned: [], excluded: [], collections: [] };
+		let empty = {
+			version: 1,
+			notebooks: [], // last known list, for menus
+			collections: {}, // collection ID -> [notebook ID]
+			pinned: [], // record keys chosen individually
+			excluded: [], // record keys kept out of a synced collection
+			docs: {},
+			failed: {},
+			uploading: null
+		};
 		// Set only once complete, so nothing can act on half-loaded records
 		if (!await IOUtils.exists(this._statePath)) {
 			this.state = empty;
@@ -96,31 +82,51 @@ var GeminiSync = {
 			this.state = { ...empty, ...await IOUtils.readJSON(this._statePath) };
 		}
 		catch (e) {
-			// Keep the damaged file for inspection. Uploaded documents are found
-			// again through their zotero_id metadata.
+			// Keep the damaged file for inspection. Uploaded PDFs are found again
+			// by the Zotero key in their titles.
 			Zotero.logError(e);
 			await IOUtils.move(this._statePath, this._statePath + ".damaged");
 			this.state = empty;
 		}
 	},
 
-	/** Writes are queued so parallel uploads cannot overwrite each other. */
+	/** Writes are queued so they cannot overwrite each other. */
 	saveState() {
 		let write = () => IOUtils.writeJSON(this._statePath, this.state, { tmpPath: this._statePath + ".tmp" });
 		this._saving = (this._saving || Promise.resolve()).then(write, write);
 		return this._saving;
 	},
 
-	/** Forget the store, e.g. after deleting it in Gemini. Deletes nothing remotely. */
-	async disconnectStore() {
-		if (this.running) throw new Error("Wait for the current sync to finish");
-		Object.assign(this.state, { storeName: "", docs: {}, failed: {}, stale: [] });
-		this._reconciled = false;
+	// ---- Notebooks ----
+
+	async refreshNotebooks(client) {
+		client ||= await this._makeClient();
+		this.state.notebooks = await client.listNotebooks();
 		await this.saveState();
-		this._setStatus("Store disconnected");
+		this._setStatus(this.status);
+		return this.state.notebooks;
 	},
 
-	// ---- Identifiers: "user/KEY" or "group123/KEY" ----
+	async createNotebook(title) {
+		let notebook = await (await this._makeClient()).createNotebook(title);
+		this.state.notebooks.unshift(notebook);
+		await this.saveState();
+		this._setStatus(this.status);
+		return notebook;
+	},
+
+	notebookTitle(id) {
+		return this.state.notebooks.find(n => n.id === id)?.title || "Unavailable notebook";
+	},
+
+	/** The known notebooks, plus any selected one that has since disappeared. */
+	notebookChoices(selected = []) {
+		let known = this.state.notebooks;
+		let missing = selected.filter(id => id && !known.some(n => n.id === id));
+		return [...known, ...missing.map(id => ({ id, title: this.notebookTitle(id) }))];
+	},
+
+	// ---- Identifiers ----
 
 	idFor(obj) {
 		let library = Zotero.Libraries.get(obj.libraryID);
@@ -135,6 +141,16 @@ var GeminiSync = {
 		return { libraryID, key };
 	},
 
+	_splitKey(recordKey) {
+		let [notebook, id] = recordKey.split("|");
+		return { notebook, id };
+	},
+
+	/** Part of every uploaded title; identifies the plugin's own uploads. */
+	_marker(id) {
+		return "[" + id.replace(/^user\//, "").replace("/", "-") + "]";
+	},
+
 	async _load(libraryID) {
 		let library = libraryID && Zotero.Libraries.get(libraryID);
 		if (!library) return false;
@@ -143,16 +159,14 @@ var GeminiSync = {
 		return true;
 	},
 
-	// ---- Choosing what to sync ----
+	// ---- Choosing what to sync, and where ----
 
 	/** PDF attachments among the given items and their children, ignoring the trash. */
-	async pdfsFromItems(items) {
+	pdfsFromItems(items) {
 		let pdfs = new Map();
-		for (let item of items) {
+		for (let item of items || []) {
 			if (!item || item.deleted || !(item.isRegularItem() || item.isAttachment())) continue;
-			let candidates = item.isAttachment()
-				? [item]
-				: await Zotero.Items.getAsync(item.getAttachments());
+			let candidates = item.isAttachment() ? [item] : Zotero.Items.get(item.getAttachments());
 			for (let a of candidates) {
 				if (a.isPDFAttachment() && !a.deleted && !a.parentItem?.deleted) pdfs.set(a.id, a);
 			}
@@ -160,95 +174,104 @@ var GeminiSync = {
 		return [...pdfs.values()];
 	},
 
-	async addItems(items) {
-		let ids = (await this.pdfsFromItems(items)).map(i => this.idFor(i));
-		this.state.pinned = [...new Set([...this.state.pinned, ...ids])];
-		this.state.excluded = this.state.excluded.filter(id => !ids.includes(id));
+	_keysFor(items, notebook) {
+		return this.pdfsFromItems(items).map(pdf => notebook + "|" + this.idFor(pdf));
+	},
+
+	areItemsIn(items, notebook) {
+		let keys = this._keysFor(items, notebook);
+		let { pinned, excluded, docs } = this.state;
+		return keys.length > 0
+			&& keys.every(k => !excluded.includes(k) && (pinned.includes(k) || k in docs));
+	},
+
+	/** Turning off also keeps the PDFs out when a synced collection contains them. */
+	async setItemsIn(items, notebook, on) {
+		let keys = this._keysFor(items, notebook);
+		let without = list => list.filter(k => !keys.includes(k));
+		this.state.pinned = on ? [...without(this.state.pinned), ...keys] : without(this.state.pinned);
+		this.state.excluded = on ? without(this.state.excluded) : [...without(this.state.excluded), ...keys];
 		await this.saveState();
-		return ids.length;
 	},
 
-	/** Remove from Gemini, and keep out even if a synced collection contains it. */
-	async removeItems(items) {
-		let ids = (await this.pdfsFromItems(items)).map(i => this.idFor(i));
-		this.state.pinned = this.state.pinned.filter(id => !ids.includes(id));
-		this.state.excluded = [...new Set([...this.state.excluded, ...ids])];
-		await this.saveState();
-		return ids.length;
+	collectionNotebooks(collection) {
+		return this.state.collections[this.idFor(collection)] || [];
 	},
 
-	isCollectionSynced(collection) {
-		return this.state.collections.includes(this.idFor(collection));
-	},
-
-	async setCollectionSynced(collection, synced) {
+	async setCollectionIn(collection, notebook, on) {
 		let id = this.idFor(collection);
-		let others = this.state.collections.filter(c => c !== id);
-		this.state.collections = synced ? [...others, id] : others;
+		let notebooks = this.collectionNotebooks(collection).filter(n => n !== notebook);
+		if (on) notebooks.push(notebook);
+		if (notebooks.length) this.state.collections[id] = notebooks;
+		else delete this.state.collections[id];
 		await this.saveState();
 	},
 
-	/** Map of id -> attachment for every PDF that belongs in Gemini. */
+	/** For the settings pane: what syncs where, in words. */
+	async describeSelection() {
+		let lines = [];
+		for (let [id, notebooks] of Object.entries(this.state.collections)) {
+			let { libraryID, key } = this._parseID(id);
+			let collection = await this._load(libraryID) && Zotero.Collections.getByLibraryAndKey(libraryID, key);
+			if (collection && !collection.deleted) {
+				lines.push(`${collection.name} → ${notebooks.map(n => this.notebookTitle(n)).join(", ")}`);
+			}
+		}
+		if (this.state.pinned.length) lines.push(`${this.state.pinned.length} PDFs chosen individually`);
+		return lines;
+	},
+
+	/** Map of record key -> attachment for every PDF that belongs in a notebook. */
 	async _collectDesired() {
 		let desired = new Map();
-		let add = async (items) => {
-			for (let pdf of await this.pdfsFromItems(items)) desired.set(this.idFor(pdf), pdf);
+		let add = (items, notebooks) => {
+			for (let pdf of this.pdfsFromItems(items)) {
+				for (let n of notebooks) desired.set(n + "|" + this.idFor(pdf), pdf);
+			}
 		};
 
-		if (this.getPref("wholeLibrary")) {
+		let libraryNotebook = this.getPref("wholeLibraryNotebook");
+		if (this.getPref("wholeLibrary") && libraryNotebook) {
 			let libraryID = Zotero.Libraries.userLibraryID;
 			await this._load(libraryID);
-			await add(await Zotero.Items.getAll(libraryID, true));
+			add(await Zotero.Items.getAll(libraryID, true), [libraryNotebook]);
 		}
-		for (let id of this.state.collections) {
+		for (let [id, notebooks] of Object.entries(this.state.collections)) {
 			let { libraryID, key } = this._parseID(id);
 			if (!await this._load(libraryID)) continue;
 			let collection = Zotero.Collections.getByLibraryAndKey(libraryID, key);
 			if (!collection || collection.deleted) continue;
 			// Includes subcollections
 			let itemIDs = new Set(collection.getDescendents(false, "item").map(d => d.id));
-			await add(await Zotero.Items.getAsync([...itemIDs]));
+			add(await Zotero.Items.getAsync([...itemIDs]), notebooks);
 		}
-		for (let id of this.state.pinned) {
+		for (let recordKey of this.state.pinned) {
+			let { notebook, id } = this._splitKey(recordKey);
 			let { libraryID, key } = this._parseID(id);
 			if (!await this._load(libraryID)) continue;
 			let item = Zotero.Items.getByLibraryAndKey(libraryID, key);
-			if (item) await add([item]);
+			if (item) add([item], [notebook]);
 		}
-		for (let id of this.state.excluded) desired.delete(id);
+		for (let recordKey of this.state.excluded) desired.delete(recordKey);
 		return desired;
 	},
 
-	// ---- Metadata ----
-
-	describe(attachment) {
+	/** "Smith 2021 - Title [ABCD1234].pdf", which Gemini Notebook shows as the source's name. */
+	titleFor(attachment) {
 		let parent = attachment.parentItem;
-		let source = parent || attachment;
-		let clip = s => String(s).slice(0, 250);
-		let title = source.getDisplayTitle() || attachment.attachmentFilename || attachment.key;
-		let field = name => (parent ? parent.getField(name, false, true) : "");
-		let creators = parent
-			? parent.getCreators().map(c => [c.firstName, c.lastName].filter(Boolean).join(" "))
-			: [];
-		let year = parseInt(field("date"));
-		let id = this.idFor(attachment);
-
-		let metadata = [
-			{ key: "zotero_id", stringValue: id },
-			{ key: "title", stringValue: clip(title) }
-		];
-		if (creators.length) metadata.push({ key: "authors", stringValue: clip(creators.join("; ")) });
-		if (year) metadata.push({ key: "year", numericValue: year });
-		if (field("DOI")) metadata.push({ key: "doi", stringValue: clip(field("DOI")) });
-		if (parent) metadata.push({ key: "item_type", stringValue: Zotero.ItemTypes.getName(parent.itemTypeID) });
-		let tags = source.getTags().map(t => clip(t.tag)).sort().slice(0, 20);
-		if (tags.length) metadata.push({ key: "tags", stringListValue: { values: tags } });
-
-		let prefix = [creators.length && parent.firstCreator, year].filter(Boolean).join(" ");
-		return {
-			displayName: (prefix ? `${prefix} - ${title}` : title).slice(0, 500),
-			customMetadata: metadata
-		};
+		let title = (parent || attachment).getDisplayTitle() || attachment.attachmentFilename || "Untitled";
+		let year = parent && parseInt(parent.getField("date", false, true));
+		let prefix = [parent?.firstCreator, year].filter(Boolean).join(" ");
+		let name = (prefix ? `${prefix} - ${title}` : title.replace(/\.pdf$/i, ""))
+			// Not allowed in file names, or invisible
+			.replace(/[\p{Cc}\p{Cf}]/gu, "")
+			.replace(/[/\\:*?"<>|]/g, "_")
+			.replace(/\s+/g, " ")
+			.trim();
+		// File names are limited to 255 bytes, and one character can take several
+		let chars = [...name];
+		while (new TextEncoder().encode(chars.join("")).length > 200) chars.pop();
+		return `${chars.join("").trim()} ${this._marker(this.idFor(attachment))}.pdf`;
 	},
 
 	// ---- Syncing ----
@@ -282,64 +305,58 @@ var GeminiSync = {
 	},
 
 	async _run(manual) {
-		if (this._stopped) throw new GeminiError("Zotero is closing", { fatal: true });
+		if (this._stopped) throw new NotebookError("Zotero is closing", { fatal: true });
 		this._setStatus("Checking…");
-		let result = { uploaded: 0, deleted: 0, unchanged: 0, missing: 0, tooLarge: 0, indexing: 0, heldDeletes: 0, errors: [] };
-		let client = this._client = await this._makeClient();
+		let result = { uploaded: 0, deleted: 0, renamed: 0, unchanged: 0, missing: 0, tooLarge: 0, processing: 0, heldDeletes: 0, errors: [] };
 		let desired = await this._collectDesired();
-		let hasRecords = Object.keys(this.state.docs).length || this.state.stale.length;
-		if (!desired.size && !hasRecords) {
+		if (!desired.size && !Object.keys(this.state.docs).length && !this.state.uploading) {
 			this._setStatus("Nothing selected to sync yet");
 			return result;
 		}
+		let client = this._client = await this._makeClient();
+		await this.refreshNotebooks(client);
 
-		let store = await this._ensureStore(client);
-		if (!this._reconciled) await this._reconcile(client, store, desired);
-
-		// Old versions whose replacement is already in place
-		for (let name of [...this.state.stale]) {
-			await this._attempt(result, name, async () => {
-				await client.deleteDocument(name);
-				this.state.stale = this.state.stale.filter(n => n !== name);
-				await this.saveState();
+		let keys = [...desired.keys(), ...Object.keys(this.state.docs), this.state.uploading].filter(Boolean);
+		let notebooks = new Set(keys.map(k => this._splitKey(k).notebook));
+		let usable = new Set();
+		for (let notebook of notebooks) {
+			await this._attempt(result, this.notebookTitle(notebook), async () => {
+				if (await this._openNotebook(client, notebook, desired, result)) usable.add(notebook);
 			});
 		}
 
-		let queue = [];
-		for (let [id, item] of desired) {
+		let jobs = [];
+		for (let [key, item] of desired) {
+			if (!usable.has(this._splitKey(key).notebook)) continue;
 			await this._attempt(result, item.getDisplayTitle(), async () => {
-				let job = await this._plan(id, item, manual, result);
-				if (job) queue.push(job);
+				let job = await this._plan(client, key, item, manual, result);
+				if (job) jobs.push(job);
 			});
 		}
 
-		let total = queue.length;
-		let finished = 0;
-		let fatal = null;
-		let worker = async () => {
-			while (queue.length && !fatal) {
-				let job = queue.shift();
-				this._setStatus(`Uploading ${finished + 1} of ${total}: ${job.info.displayName}`);
-				try {
-					await this._attempt(result, job.info.displayName, () => this._upload(client, store, job, result));
-				}
-				catch (e) {
-					fatal ||= e;
-				}
-				finished++;
+		let failures = 0;
+		for (let [i, job] of jobs.entries()) {
+			this._setStatus(`Uploading ${i + 1} of ${jobs.length}: ${job.title}`);
+			let before = result.errors.length;
+			await this._attempt(result, job.title, () => this._upload(client, job, result));
+			failures = result.errors.length > before ? failures + 1 : 0;
+			if (failures >= this.MAX_CONSECUTIVE_FAILURES && i + 1 < jobs.length) {
+				throw new NotebookError(
+					`${failures} uploads in a row failed, so the rest were not tried. The notebook may be full. ${result.errors.at(-1)}`,
+					{ fatal: true }
+				);
 			}
-		};
-		await Promise.all(Array.from({ length: this.CONCURRENCY }, worker));
-		if (fatal) throw fatal;
+		}
 
-		await this._deleteRemoved(client, desired, manual, result);
+		await this._deleteRemoved(client, desired, usable, manual, result);
+		await this._awaitProcessing(client, usable, result);
 		this._setStatus(this.summarize(result));
 		return result;
 	},
 
 	/** Record per-file failures and carry on; let fatal ones stop the run. */
 	async _attempt(result, label, fn) {
-		if (this._stopped) throw new GeminiError("Zotero is closing", { fatal: true });
+		if (this._stopped) throw new NotebookError("Zotero is closing", { fatal: true });
 		try {
 			await fn();
 		}
@@ -350,73 +367,97 @@ var GeminiSync = {
 		}
 	},
 
-	async _ensureStore(client) {
-		if (this.state.storeName) {
-			if (this._reconciled) return this.state.storeName;
-			try {
-				await client.getStore(this.state.storeName);
-				return this.state.storeName;
-			}
-			catch (e) {
-				if (e.status !== 404 && e.status !== 403) throw e;
-				throw new GeminiError(
-					"The Gemini store is missing or belongs to another API key. "
-					+ "Use “Disconnect store” in Settings → Gemini Sync to start again.",
-					{ status: e.status, fatal: true }
-				);
-			}
-		}
-		let displayName = this.getPref("storeDisplayName") || "Zotero Library";
-		let store = await client.findStore(displayName) || await client.createStore(displayName);
-		this.state.storeName = store.name;
-		await this.saveState();
-		return store.name;
+	_recordsIn(notebook) {
+		return Object.entries(this.state.docs).filter(([key]) => this._splitKey(key).notebook === notebook);
 	},
 
-	/**
-	 * Once per session, compare our records with the store. Finds documents that
-	 * were removed in Gemini, and adopts matching ones uploaded by an interrupted
-	 * run or by another computer, so they are not uploaded (and billed) twice.
-	 * Documents this plugin did not upload are left alone.
-	 */
-	async _reconcile(client, store, desired) {
-		this._setStatus("Comparing with Gemini…");
-		let remote = await client.listDocuments(store);
-		let names = new Set(remote.map(d => d.name));
-		for (let [id, record] of Object.entries(this.state.docs)) {
-			if (record.doc && !names.has(record.doc)) {
-				delete record.doc;
-				if (!record.operation) delete this.state.docs[id];
-			}
+	/** Bring our records in line with what the notebook actually contains. */
+	async _openNotebook(client, notebook, desired, result) {
+		let wanted = [...desired.keys()].filter(k => this._splitKey(k).notebook === notebook);
+		let sources;
+		try {
+			sources = await client.listSources(notebook);
 		}
-		let meta = (doc, key) => doc.customMetadata?.find(m => m.key === key)?.stringValue;
-		let seen = new Set();
-		// Newest first, so the latest version of each PDF is the one kept
-		remote.sort((a, b) => String(b.createTime).localeCompare(String(a.createTime)));
-		for (let doc of remote) {
-			let id = meta(doc, "zotero_id");
-			// Leave alone anything we did not upload, or whose upload is in progress
-			if (!id || !desired.has(id) || this.state.docs[id]?.operation) continue;
-			if (seen.has(id) || doc.state === "STATE_FAILED") {
-				// An older or unusable copy of the same PDF
-				if (!this.state.stale.includes(doc.name)) this.state.stale.push(doc.name);
-				if (this.state.docs[id]?.doc === doc.name) delete this.state.docs[id];
-				continue;
+		catch (e) {
+			if (!e.notFound) throw e;
+			if (wanted.length) throw new NotebookError("This notebook no longer exists. Choose another one.");
+			// The notebook was deleted and nothing should go there any more
+			for (let [key] of this._recordsIn(notebook)) delete this.state.docs[key];
+			await this.saveState();
+			return false;
+		}
+
+		// Zotero closed during an upload, which may have left an incomplete source
+		let interrupted = this.state.uploading;
+		if (interrupted && this._splitKey(interrupted).notebook === notebook) {
+			sources = await this._deleteUnrecorded(client, interrupted, sources);
+			this.state.uploading = null;
+		}
+
+		await this._settle(client, notebook, sources, result);
+
+		// Recognize earlier uploads when the records were lost
+		for (let key of wanted) {
+			if (this.state.docs[key]) continue;
+			let marker = this._marker(this._splitKey(key).id);
+			let source = sources.find(s => s.title?.includes(marker) && s.status !== NotebookClient.STATUS_FAILED);
+			if (source) this.state.docs[key] = { source: source.id, title: source.title, md5: null };
+		}
+		await this.saveState();
+		return true;
+	},
+
+	/** Delete copies of one PDF that an unsuccessful upload left behind. */
+	async _deleteUnrecorded(client, key, sources) {
+		let { notebook, id } = this._splitKey(key);
+		sources ||= await client.listSources(notebook);
+		let record = this.state.docs[key];
+		let leftovers = sources.filter(s => s.title?.includes(this._marker(id))
+			&& s.id !== record?.source && s.id !== record?.replaces);
+		for (let source of leftovers) await client.deleteSource(source.id);
+		return sources.filter(s => !leftovers.includes(s));
+	},
+
+	/** Act on the processing results of uploaded PDFs. */
+	async _settle(client, notebook, sources, result) {
+		let byID = new Map(sources.map(s => [s.id, s]));
+		for (let [key, record] of this._recordsIn(notebook)) {
+			let source = byID.get(record.source);
+			let old = byID.has(record.replaces) ? record.replaces : null;
+			// An empty md5 means the kept version is out of date
+			let revert = () => {
+				if (old) this.state.docs[key] = { source: old, title: byID.get(old).title, md5: "" };
+				else delete this.state.docs[key];
+			};
+			if (!source) {
+				revert();
 			}
-			seen.add(id);
-			if (this.state.docs[id]?.doc !== doc.name) {
-				this.state.docs[id] = { doc: doc.name, md5: meta(doc, "md5"), metadata: meta(doc, "metadata_hash") };
+			else if (record.processing && source.status === NotebookClient.STATUS_FAILED) {
+				await this._attempt(result, record.title, async () => {
+					await client.deleteSource(record.source);
+					let message = "Gemini Notebook could not read this PDF";
+					this.state.failed[key] = { size: record.size, mtime: record.mtime, message };
+					revert();
+					throw new NotebookError(message);
+				});
+			}
+			else if (record.processing && source.status === NotebookClient.STATUS_READY) {
+				// Only now is it safe to drop the old version
+				await this._attempt(result, record.title, async () => {
+					if (old) await client.deleteSource(old);
+					delete record.replaces;
+					delete record.processing;
+				});
 			}
 		}
 		await this.saveState();
-		this._reconciled = true;
 	},
 
 	/** Decide whether a PDF needs uploading. Returns a job, or null. */
-	async _plan(id, item, manual, result) {
+	async _plan(client, key, item, manual, result) {
 		let path = await item.getFilePathAsync();
 		if (!path) {
-			// Not downloaded to this computer. An existing Gemini copy is kept.
+			// Not downloaded to this computer. An existing copy is kept.
 			result.missing++;
 			return null;
 		}
@@ -425,144 +466,118 @@ var GeminiSync = {
 			result.tooLarge++;
 			return null;
 		}
-		let record = this.state.docs[id];
-		let failure = this.state.failed[id];
+		let failure = this.state.failed[key];
 		if (!manual && failure?.size === size && failure.mtime === mtime) {
-			// Gemini already refused this exact file; only "Sync Now" tries again
-			throw new GeminiError(failure.message);
+			// This exact file was already refused; only "Sync Now" tries again
+			throw new NotebookError(failure.message);
 		}
+		let record = this.state.docs[key];
 		// Hash only when the file's size or date changed
 		let md5 = record?.md5 && record.size === size && record.mtime === mtime
 			? record.md5
 			: await Zotero.Utilities.Internal.md5Async(path);
-		let info = this.describe(item);
-		let metadata = Zotero.Utilities.Internal.md5(JSON.stringify(info));
+		let title = this.titleFor(item);
 
-		if (record?.md5 === md5) {
-			Object.assign(record, { size, mtime });
-			let metadataChanged = this.getPref("updateMetadata") && record.metadata !== metadata;
-			if (record.doc && !metadataChanged) {
-				result.unchanged++;
-				return null;
+		// null: found in the notebook after our records were lost, so assume it is current
+		if (record && (record.md5 === md5 || record.md5 === null)) {
+			Object.assign(record, { md5, size, mtime });
+			if (record.title !== title && !record.processing) {
+				await client.renameSource(this._splitKey(key).notebook, record.source, title);
+				record.title = title;
+				result.renamed++;
 			}
-			if (record.operation) return { id, size, mtime, info, resume: true };
+			else {
+				result.unchanged++;
+			}
+			await this.saveState();
+			return null;
 		}
-		info.customMetadata.push(
-			{ key: "md5", stringValue: md5 },
-			{ key: "metadata_hash", stringValue: metadata }
-		);
-		return { id, path, size, mtime, md5, metadata, info };
+		return { key, path, size, mtime, md5, title };
 	},
 
-	async _upload(client, store, job, result) {
-		let record = this.state.docs[job.id];
-		let operation;
-		if (job.resume) {
-			operation = { name: record.operation };
-		}
-		else {
-			try {
-				operation = await client.startUpload(store, job.path, job.size, job.info);
-			}
-			catch (e) {
-				if (e.status === 404) {
-					e.fatal = true;
-					e.message = "The Gemini store no longer exists. Use “Disconnect store” in Settings → Gemini Sync.";
-				}
-				// The document may exist even though the reply was lost, so look
-				// for it before trying this file again
-				this._reconciled = false;
-				if (e.status === 400) await this._recordFailure(job, e);
-				throw e;
-			}
-			// Saved before waiting, so a restart resumes instead of uploading again
-			let { size, mtime, md5, metadata } = job;
-			record = this.state.docs[job.id] = {
-				size, mtime, md5, metadata,
-				operation: operation.name,
-				replaces: record?.doc || record?.replaces
-			};
-			await this.saveState();
-		}
+	async _upload(client, { key, path, size, mtime, md5, title }, result) {
+		let record = this.state.docs[key];
+		this.state.uploading = key;
+		await this.saveState();
 
-		let done;
+		// The file's name becomes the source's title, so upload a renamed copy
+		let dir = PathUtils.join(PathUtils.tempDir, "gemini-notebook-sync-" + Zotero.Utilities.randomString());
+		let source;
 		try {
-			done = await client.waitForOperation(operation);
+			await IOUtils.makeDirectory(dir, { permissions: 0o700 });
+			let copy = PathUtils.join(dir, title);
+			await IOUtils.copy(path, copy);
+			source = await client.addFile(this._splitKey(key).notebook, copy);
 		}
 		catch (e) {
-			if (!e.fatal && (e.status === 0 || e.status === 404)) {
-				// Indexing failed or the operation expired: upload again next time,
-				// keeping the previous version if there was one
-				if (record.replaces) this.state.docs[job.id] = { doc: record.replaces };
-				else delete this.state.docs[job.id];
-				this._reconciled = false;
-				await this._recordFailure(job, e);
+			// If this fails too, `uploading` stays set and the next run cleans up
+			if (!e.fatal) {
+				await this._deleteUnrecorded(client, key);
+				this.state.uploading = null;
+				await this.saveState();
 			}
 			throw e;
 		}
-		if (!done) {
-			result.indexing++;
-			return;
+		finally {
+			await IOUtils.remove(dir, { recursive: true, ignoreAbsent: true });
 		}
 
-		let doc = done.response?.documentName;
-		if (!doc) {
-			let match = (await client.listDocuments(store)).find(d =>
-				d.name !== record.replaces
-				&& d.customMetadata?.some(m => m.key === "zotero_id" && m.stringValue === job.id)
-				&& d.customMetadata?.some(m => m.key === "md5" && m.stringValue === record.md5));
-			if (!match) throw new GeminiError("Gemini did not report the uploaded document");
-			doc = match.name;
-		}
-		// Only now is it safe to drop the old version
-		if (record.replaces) this.state.stale.push(record.replaces);
-		delete record.operation;
-		delete record.replaces;
-		record.doc = doc;
-		delete this.state.failed[job.id];
+		// A version that never finished processing is replaced along with the older one
+		if (record?.replaces) await client.deleteSource(record.source);
+		this.state.docs[key] = {
+			source, title, md5, size, mtime,
+			processing: true,
+			replaces: record?.replaces || record?.source
+		};
+		this.state.uploading = null;
+		delete this.state.failed[key];
 		await this.saveState();
 		result.uploaded++;
+	},
 
-		for (let name of this.state.stale.slice()) {
-			if (name === doc) continue;
-			await client.deleteDocument(name);
-			this.state.stale = this.state.stale.filter(n => n !== name);
-			await this.saveState();
+	/** Wait briefly so that unreadable PDFs are reported in the same run. */
+	async _awaitProcessing(client, notebooks, result) {
+		let waiting = () => [...notebooks].filter(n => this._recordsIn(n).some(([, r]) => r.processing));
+		let deadline = Date.now() + this.PROCESSING_WAIT;
+		while (waiting().length) {
+			this._setStatus("Gemini Notebook is reading the new PDFs…");
+			for (let notebook of waiting()) {
+				await this._attempt(result, this.notebookTitle(notebook), async () => {
+					await this._settle(client, notebook, await client.listSources(notebook), result);
+				});
+			}
+			if (!waiting().length || Date.now() > deadline) break;
+			await new Promise(resolve => setTimeout(resolve, this.PROCESSING_POLL));
+			if (this._stopped) break;
 		}
+		result.processing = Object.values(this.state.docs).filter(r => r.processing).length;
 	},
 
-	_recordFailure({ id, size, mtime }, e) {
-		this.state.failed[id] = { size, mtime, message: e.message };
-		return this.saveState();
-	},
-
-	/** Delete Gemini copies of PDFs that are no longer wanted. */
-	async _deleteRemoved(client, desired, manual, result) {
+	/** Delete copies of PDFs that are no longer wanted. */
+	async _deleteRemoved(client, desired, usable, manual, result) {
 		let excluded = new Set(this.state.excluded);
 		let mirror = this.getPref("removeDeleted");
-		let ids = Object.keys(this.state.docs)
-			.filter(id => !desired.has(id) && (mirror || excluded.has(id)))
-			// A library that is not available here says nothing about its PDFs
-			.filter(id => this._parseID(id).libraryID);
-		if (ids.length > this.MAX_UNCONFIRMED_DELETES
-				&& !(manual && await this.confirmDeletes?.(ids.length))) {
-			result.heldDeletes = ids.length;
+		let keys = Object.keys(this.state.docs)
+			.filter(key => !desired.has(key) && (mirror || excluded.has(key)))
+			.filter((key) => {
+				let { notebook, id } = this._splitKey(key);
+				// A library that is not available here says nothing about its PDFs
+				return usable.has(notebook) && this._parseID(id).libraryID;
+			});
+		if (keys.length > this.MAX_UNCONFIRMED_DELETES
+				&& !(manual && await this.confirmDeletes?.(keys.length))) {
+			result.heldDeletes = keys.length;
 			return;
 		}
-		for (let id of ids) {
-			await this._attempt(result, id, async () => {
-				let record = this.state.docs[id];
-				if (record.operation) {
-					// Still being indexed; its document name is not known yet
-					let done = await client.waitForOperation({ name: record.operation }, 60000);
-					if (!done) return;
-					record.doc = done.response?.documentName;
-					delete record.operation;
+		for (let key of keys) {
+			let record = this.state.docs[key];
+			await this._attempt(result, record.title, async () => {
+				if (record.replaces) {
+					await client.deleteSource(record.replaces);
+					delete record.replaces;
 				}
-				for (let name of [record.doc, record.replaces]) {
-					if (name) await client.deleteDocument(name);
-				}
-				delete this.state.docs[id];
+				await client.deleteSource(record.source);
+				delete this.state.docs[key];
 				await this.saveState();
 				result.deleted++;
 			});
@@ -579,7 +594,7 @@ var GeminiSync = {
 
 	/** Each change restarts the timer, so a burst of edits causes one sync. */
 	scheduleAuto(delay = this.AUTO_DELAY) {
-		if (this._stopped || !this.getPref("autoSync") || !this.hasKey()) return;
+		if (this._stopped || !this.getPref("autoSync")) return;
 		clearTimeout(this._timer);
 		this._timer = setTimeout(() => {
 			if (Zotero.Sync.Runner.syncInProgress) {
@@ -595,9 +610,10 @@ var GeminiSync = {
 
 	summarize(r) {
 		let parts = [`${r.uploaded} uploaded`, `${r.deleted} removed`, `${r.unchanged} unchanged`];
-		if (r.indexing) parts.push(`${r.indexing} still being indexed`);
+		if (r.renamed) parts.push(`${r.renamed} renamed`);
+		if (r.processing) parts.push(`${r.processing} still being read`);
 		if (r.missing) parts.push(`${r.missing} not on this computer`);
-		if (r.tooLarge) parts.push(`${r.tooLarge} over 100 MB`);
+		if (r.tooLarge) parts.push(`${r.tooLarge} over 200 MB`);
 		if (r.heldDeletes) parts.push(`${r.heldDeletes} removals waiting for “Sync Now”`);
 		if (r.errors.length) parts.push(`${r.errors.length} failed (${r.errors[0]})`);
 		return parts.join(", ");
@@ -610,7 +626,7 @@ var GeminiSync = {
 
 	_setStatus(text) {
 		this.status = text;
-		Zotero.debug("Gemini Sync: " + text);
+		Zotero.debug("Gemini Notebook Sync: " + text);
 		for (let fn of this._listeners) {
 			try {
 				fn(text);

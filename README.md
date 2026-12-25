@@ -1,7 +1,37 @@
-# Gemini Sync for Zotero
+# Gemini Notebook Sync for Zotero
 
-One-way sync of PDFs from Zotero 10 to a Gemini **File Search store**, using the Gemini API.
-It runs inside Zotero and does not use Zotero's local REST API. It never changes your Zotero library.
+One-way sync of PDFs from Zotero 10 to notebooks in a **personal Gemini Notebook** (formerly NotebookLM) account.
+You choose which notebook each collection or item goes to. It runs inside Zotero, does not use Zotero's local REST API,
+and never changes your Zotero library. No Gemini API key is needed.
+
+> **Unofficial.** Google has no API for personal accounts, so this plugin uses the third-party
+> [`nlm` tool](https://github.com/jacob-bd/gemini-notebook-mcp-cli), which reuses your browser sign-in. A change by Google can
+> break it at any time. Check that Google's terms allow this for your use.
+
+## Set up
+
+1. Install the `nlm` tool (`uv tool install notebooklm-mcp-cli`) and sign in with `nlm login`.
+2. Build the plugin (below), then in Zotero open **Tools → Plugins**, click the gear, choose **Install Plugin From File…** and pick the `.xpi` in `dist/`.
+3. Open **Zotero → Settings → Gemini Notebook** and check that it says *Connected*.
+
+## Use
+
+- **A collection:** right-click it → *Keep Collection Synced to Gemini Notebook* → pick a notebook. Subcollections are included.
+- **Single items:** right-click → *Sync PDF to Gemini Notebook* → pick a notebook.
+- **Everything in My Library:** choose a notebook in the settings.
+
+A tick marks each notebook in use; pick it again to stop. You can pick more than one, or create a new notebook from the same menu.
+Changes then sync after about 30 seconds. **Tools → Gemini Notebook Sync → Sync Now** runs it immediately.
+
+## Good to know
+
+- Sources are named like `Smith 2021 - Title [ABCD1234].pdf`. The code is the Zotero item key. Keep it when renaming: the plugin uses it to
+  recognize its own uploads, and it leaves all other sources alone.
+- A changed PDF replaces the old copy once the new one has been read. An edited title or author only renames the source.
+- A PDF you trash or stop syncing is removed from the notebook. This can be turned off. Removing more than 25 at once needs *Sync Now* and a confirmation.
+- Notebooks have a source limit that depends on your Google plan. After three failed uploads in a row, the run stops.
+- PDFs over 200 MB, or not downloaded to this computer, are skipped.
+- Zotero highlights and notes are not included, because Zotero does not store them in the PDF file.
 
 ## Build the .xpi
 
@@ -11,49 +41,12 @@ An `.xpi` is a zip of the `plugin/` folder with `manifest.json` at its top level
 ./build.sh
 ```
 
-This writes `dist/gemini-sync-<version>.xpi`. The version comes from `plugin/manifest.json`; raise it there for each release.
-
-## Install
-
-1. In Zotero, open **Tools → Plugins**, click the gear, choose **Install Plugin From File…** and pick the `.xpi` you built in `dist/`.
-2. Create an API key at <https://aistudio.google.com/apikey>.
-3. In **Zotero → Settings → Gemini Sync**, paste the key and click **Save and Test**.
-
-## Use
-
-- **A collection:** right-click it → *Keep Collection Synced to Gemini* (includes subcollections).
-- **Single items:** right-click → *Sync PDF to Gemini* or *Remove PDF from Gemini*.
-- **Everything:** tick *Sync every PDF in My Library* in the settings.
-
-After that, changes sync about 30 seconds after you make them. **Tools → Gemini Sync → Sync Now** runs it immediately.
-
-## Good to know
-
-- Synced PDFs are reachable **only through the Gemini API**. They do not appear in the Gemini app or in NotebookLM.
-- PDFs leave your computer and go to Google. Google's API terms for free and paid projects differ on how content may be used.
-- Google charges once to index each PDF; storage is free. Google's limits are 100 MB per file, and 1 GB total on the free tier (index data counts, so roughly 330 MB of PDFs).
-- PDFs not downloaded to this computer are skipped, and any copy already in Gemini is kept.
-- Automatic sync never removes more than 25 PDFs at once; *Sync Now* asks first.
-- The plugin deletes only documents that it uploaded.
-- Zotero highlights and notes are not included, because Zotero does not store them in the PDF file.
-
-## Ask questions about the PDFs
-
-Copy the Store ID from the settings, then:
-
-```bash
-curl "https://generativelanguage.googleapis.com/v1beta/interactions" \
-  -H "x-goog-api-key: $GEMINI_API_KEY" -H "Content-Type: application/json" \
-  -d '{"model": "gemini-helium", "input": "What do my papers say about X?",
-       "tools": [{"type": "file_search", "file_search_store_names": ["fileSearchStores/YOUR-STORE-ID"]}]}'
-```
-
-Each document carries `title`, `authors`, `year`, `doi`, `tags`, `item_type` and `zotero_id`, usable in
-`metadata_filter` (for example `"year > 2015"`).
+This writes `dist/gemini-notebook-sync-<version>.xpi`. The version comes from `plugin/manifest.json`; raise it there for each release.
 
 ## Develop
 
-- `plugin/src/gemini-client.js`: Gemini REST calls; `sync.js`: sync logic; `ui.js`: menus and progress
-- `node test/run.mjs` installs it in a separate headless Zotero with a temporary library and tests it against a mock Gemini server
+- `plugin/src/notebook-client.js`: calls the `nlm` tool; `sync.js`: sync logic; `ui.js`: menus and progress
+- `node test/run.mjs` installs the plugin in a separate headless Zotero with a temporary library and a fake `nlm` tool.
+  With `GS_REAL=1` it also lists your notebooks through the real tool, without changing anything.
 
-Sync records are kept in `gemini-sync.json` in the Zotero data folder.
+Sync records are kept in `gemini-notebook-sync.json` in the Zotero data folder.
