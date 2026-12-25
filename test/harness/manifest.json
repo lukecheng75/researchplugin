@@ -1,0 +1,2 @@
+{ "manifest_version": 2, "name": "Gemini Sync tests", "version": "1.0",
+  "applications": { "zotero": { "id": "gemini-sync-tests@local", "update_url": "https://gemini-sync.invalid/updates.json", "strict_min_version": "10.0", "strict_max_version": "10.*" } } }
