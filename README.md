@@ -11,7 +11,7 @@ and never changes your Zotero library. No Gemini API key is needed.
 ## Set up
 
 1. Install the `nlm` tool (`uv tool install notebooklm-mcp-cli`) and sign in with `nlm login`.
-2. Build the plugin (below), then in Zotero open **Tools → Plugins**, click the gear, choose **Install Plugin From File…** and pick the `.xpi` in `dist/`.
+2. Download the `.xpi` from [`dist/`](dist/), or build it (below). In Zotero, open **Tools → Plugins**, click the gear, choose **Install Plugin From File…** and pick that file.
 3. Open **Zotero → Settings → Gemini Notebook** and check that it says *Connected*.
 
 ## Use
@@ -41,7 +41,7 @@ An `.xpi` is a zip of the `plugin/` folder with `manifest.json` at its top level
 ./build.sh
 ```
 
-This writes `dist/gemini-notebook-sync-<version>.xpi`. The version comes from `plugin/manifest.json`; raise it there for each release.
+This writes `dist/gemini-notebook-sync-<version>.xpi`. The version comes from `plugin/manifest.json`; raise it there for each release, and commit the new `.xpi`.
 
 ## Develop
 
