@@ -27,6 +27,10 @@ Changes then sync after about 30 seconds. **Tools → Gemini Notebook Sync → S
 
 - Sources are named like `Smith 2021 - Title [ABCD1234].pdf`. The code is the Zotero item key. Keep it when renaming: the plugin uses it to
   recognize its own uploads, and it leaves all other sources alone.
+- Only the original PDF of each paper is sent. PDFs tagged `BabelDOC_translated` (the tag can be changed in the settings), or named like
+  `…_zh-CN_dual.pdf` or `…_zh.pdf`, count as translations. If several others remain, the one added to Zotero first is used.
+  A paper's only PDF is sent whatever its name, unless it has the tag. Markdown files are never sent.
+  To send a different PDF, right-click that PDF itself instead of the paper.
 - A changed PDF replaces the old copy once the new one has been read. An edited title or author only renames the source.
 - A PDF you trash or stop syncing is removed from the notebook. This can be turned off. Removing more than 25 at once needs *Sync Now* and a confirmation.
 - Notebooks have a source limit that depends on your Google plan. After three failed uploads in a row, the run stops.

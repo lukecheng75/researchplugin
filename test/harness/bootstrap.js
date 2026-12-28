@@ -189,6 +189,42 @@ async function run() {
 		await until(async () => (await sources("A")).some(s => s.title.includes("Delta")), "automatic sync");
 		NS.setPref("autoSync", false); await NS.running;
 	});
+	await test("only a paper's original PDF is sent", async () => {
+		let p = await make("Paper", null);
+		let attach = async (name, tag, type) => {
+			let path = PathUtils.join(dir, name); await IOUtils.writeUTF8(path, "%PDF-1.4\n" + name);
+			let att = await Zotero.Attachments.importFromFile({ file: path, parentItemID: p.item.id, contentType: type });
+			if (tag) { att.addTag(tag); await att.saveTx(); }
+			return att;
+		};
+		let tagged = await attach("Paper 1.pdf", "BabelDOC_translated");
+		let chosen = await attach("Paper 2.pdf"); // untagged extra copy
+		await attach("notes.md", null, "text/markdown");
+		// Even when a translation is older than the original
+		for (let n of ["Paper_zh.pdf", "Paper_zh-CN_dual.pdf", "Paper (English and zh-TW dual).pdf"]) {
+			let t = await attach(n); eq(NS._hasTranslationName(t), true, n);
+			t.dateAdded = "2001-01-01 00:00:00"; await t.saveTx();
+		}
+		for (let n of ["Zhang 2024 - Zhuangzi.pdf", "Smith - Dual process theory.pdf", "Li-Zhao.pdf"]) {
+			let t = await attach(n); eq(NS._hasTranslationName(t), false, n);
+		}
+		eq(NS.pdfsFromItems([p.item]).map(x => x.key), [p.att.key]);
+		await NS.setItemsIn([p.item], "B", true); await sync();
+		let mine = async nb => (await sources(nb)).filter(s => s.title.includes("- Paper [")).length;
+		eq([await mine("A"), await mine("B")], [1, 1]);
+		// A paper's only PDF is sent despite its name, but not if tagged as a translation
+		let only = await make("Only", null); only.att.setField("title", "Only_zh.pdf"); await only.att.saveTx();
+		eq(NS.pdfsFromItems([only.item]).length, 1);
+		only.att.addTag("BabelDOC_translated"); await only.att.saveTx(); eq(NS.pdfsFromItems([only.item]).length, 0);
+		// Choosing a PDF directly is respected
+		await NS.setItemsIn([chosen], "B", true); await sync(); eq(await mine("B"), 2);
+		// Choices saved by 0.2 included translations; the update removes them
+		NS.state.pinned.push("B|user/" + tagged.key); await sync(); eq(await mine("B"), 3);
+		NS.state.version = 1; await sync(); eq([await mine("B"), NS.state.version], [1, 2]);
+		await NS.setItemsIn([chosen], "B", true); await sync(); eq(await mine("B"), 2);
+		await NS.setItemsIn([p.item], "B", false); await sync(); eq(await mine("B"), 0);
+		NS.setPref("originalsOnly", false); eq(NS.pdfsFromItems([p.item]).length, 9); NS.setPref("originalsOnly", true);
+	});
 	await test("the notebook menus list notebooks and tick the chosen ones", async () => {
 		await NS.setCollectionIn(col, "B", true);
 		let doc = Zotero.getMainWindow().document, PopupEvent = doc.defaultView.Event;
@@ -211,6 +247,11 @@ async function run() {
 		await until(() => NS.collectionNotebooks(col).length === 2, "click"); await NS.running; m.popup.remove();
 		m = open("main/library/item", { items: [c.item] });
 		eq(entries(m.menus[0]), ["✓Thesis", "Reading list", "New Notebook…", "Refresh Notebook List"]); m.popup.remove();
+		// A deleted notebook can still be unticked
+		await NS.setItemsIn([c.item], "gone", true);
+		m = open("main/library/item", { items: [c.item] });
+		eq(entries(m.menus[0]).slice(0, 3), ["✓Thesis", "Reading list", "✓Unavailable notebook"]); m.popup.remove();
+		await NS.setItemsIn([c.item], "gone", false);
 		m = open("main/library/item", { items: [] }); eq(m.menus.length, 0); m.popup.remove();
 	});
 	await test("the settings pane shows the connection, selection and notebook choice", async () => {

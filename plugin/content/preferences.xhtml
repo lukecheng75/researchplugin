@@ -22,6 +22,11 @@
 
 	<groupbox>
 		<label><html:h2>Options</html:h2></label>
+		<checkbox label="Send only the original PDF of each paper, not translations or extra copies" preference="extensions.geminiNotebookSync.originalsOnly"/>
+		<hbox align="center" style="margin-inline-start: 24px">
+			<html:label for="gns-translation-tag">Tag that marks translations:</html:label>
+			<html:input id="gns-translation-tag" type="text" preference="extensions.geminiNotebookSync.translationTag" style="flex: 1"/>
+		</hbox>
 		<checkbox label="Sync automatically when the library changes" preference="extensions.geminiNotebookSync.autoSync"/>
 		<checkbox label="Remove PDFs from the notebook when they are deleted or no longer selected" preference="extensions.geminiNotebookSync.removeDeleted"/>
 	</groupbox>

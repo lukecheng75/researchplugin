@@ -23,7 +23,9 @@ var NotebookUI = {
 		// ---- Items ----
 		this._register(pluginID, "item", "main/library/item", [this._notebookMenu({
 			label: "Sync PDF to Gemini Notebook",
-			getTarget: ({ items }) => (NotebookSync.pdfsFromItems(items).length ? items : null),
+			getTarget: ({ items }) => (NotebookSync.pdfsFromItems(items, { all: true }).length ? items : null),
+			// Includes deleted notebooks, so that they can be unticked
+			getSelected: items => NotebookSync.itemNotebooks(items),
 			isOn: (items, notebook) => NotebookSync.areItemsIn(items, notebook),
 			set: async (items, notebook, on) => {
 				await NotebookSync.setItemsIn(items, notebook, on);

@@ -64,7 +64,7 @@ var NotebookSync = {
 
 	async _loadState() {
 		let empty = {
-			version: 1,
+			version: 2, // 1: written by 0.2, see _dropOldTranslations()
 			notebooks: [], // last known list, for menus
 			collections: {}, // collection ID -> [notebook ID]
 			pinned: [], // record keys chosen individually
@@ -161,21 +161,48 @@ var NotebookSync = {
 
 	// ---- Choosing what to sync, and where ----
 
-	/** PDF attachments among the given items and their children, ignoring the trash. */
-	pdfsFromItems(items) {
+	_hasTranslationTag(attachment) {
+		let tag = this.getPref("translationTag").trim().toLowerCase();
+		return !!tag && attachment.getTags().some(t => t.tag.toLowerCase() === tag);
+	},
+
+	/** Names such as "…_zh-CN_dual.pdf" or "…_zh.pdf". */
+	_hasTranslationName(attachment) {
+		return [attachment.attachmentFilename, attachment.getField("title")].some(name =>
+			/[_ .(-]zh([_-](cn|tw|hk|hans|hant))?(?![a-z])|[_ ](dual|mono)\)?(\.pdf)?$/i.test(name || ""));
+	},
+
+	/**
+	 * Of one paper's PDFs, the oldest that is not a translation. A name is weaker
+	 * evidence than the tag, so it only decides when there is another PDF to use.
+	 */
+	_originalOf(pdfs) {
+		// Dates sort as text. PDFs added together differ by a "1" or a suffix, so prefer the shorter name.
+		let order = (a, b) => a.dateAdded.localeCompare(b.dateAdded)
+			|| (a.attachmentFilename || "").length - (b.attachmentFilename || "").length;
+		let untagged = pdfs.filter(a => !this._hasTranslationTag(a)).sort(order);
+		return [untagged.find(a => !this._hasTranslationName(a)) || untagged[0]].filter(Boolean);
+	},
+
+	/**
+	 * PDF attachments among the given items and their children, ignoring the trash.
+	 * For a paper, only its original counts, unless that option is off or `all` is
+	 * set. A PDF that is itself among the items always counts.
+	 */
+	pdfsFromItems(items, { all = !this.getPref("originalsOnly") } = {}) {
 		let pdfs = new Map();
 		for (let item of items || []) {
 			if (!item || item.deleted || !(item.isRegularItem() || item.isAttachment())) continue;
 			let candidates = item.isAttachment() ? [item] : Zotero.Items.get(item.getAttachments());
-			for (let a of candidates) {
-				if (a.isPDFAttachment() && !a.deleted && !a.parentItem?.deleted) pdfs.set(a.id, a);
-			}
+			candidates = candidates.filter(a => a.isPDFAttachment() && !a.deleted && !a.parentItem?.deleted);
+			if (!all && !item.isAttachment()) candidates = this._originalOf(candidates);
+			for (let a of candidates) pdfs.set(a.id, a);
 		}
 		return [...pdfs.values()];
 	},
 
-	_keysFor(items, notebook) {
-		return this.pdfsFromItems(items).map(pdf => notebook + "|" + this.idFor(pdf));
+	_keysFor(items, notebook, options) {
+		return this.pdfsFromItems(items, options).map(pdf => notebook + "|" + this.idFor(pdf));
 	},
 
 	areItemsIn(items, notebook) {
@@ -185,9 +212,17 @@ var NotebookSync = {
 			&& keys.every(k => !excluded.includes(k) && (pinned.includes(k) || k in docs));
 	},
 
+	/** The notebooks that any of these items were individually chosen for. */
+	itemNotebooks(items) {
+		let ids = new Set(this.pdfsFromItems(items, { all: true }).map(pdf => this.idFor(pdf)));
+		let chosen = this.state.pinned.map(k => this._splitKey(k)).filter(({ id }) => ids.has(id));
+		return [...new Set(chosen.map(({ notebook }) => notebook))];
+	},
+
 	/** Turning off also keeps the PDFs out when a synced collection contains them. */
 	async setItemsIn(items, notebook, on) {
-		let keys = this._keysFor(items, notebook);
+		// Turning a paper off covers all its PDFs, including any chosen separately
+		let keys = this._keysFor(items, notebook, on ? undefined : { all: true });
 		let without = list => list.filter(k => !keys.includes(k));
 		this.state.pinned = on ? [...without(this.state.pinned), ...keys] : without(this.state.pinned);
 		this.state.excluded = on ? without(this.state.excluded) : [...without(this.state.excluded), ...keys];
@@ -219,6 +254,24 @@ var NotebookSync = {
 		}
 		if (this.state.pinned.length) lines.push(`${this.state.pinned.length} PDFs chosen individually`);
 		return lines;
+	},
+
+	/**
+	 * Version 0.2 chose every PDF of a paper. Drop the ones that are not the
+	 * original, once; PDFs chosen separately after this are respected.
+	 */
+	async _dropOldTranslations() {
+		if (this.state.version >= 2 || !this.getPref("originalsOnly")) return;
+		let kept = [];
+		for (let recordKey of this.state.pinned) {
+			let { libraryID, key } = this._parseID(this._splitKey(recordKey).id);
+			let item = await this._load(libraryID) && Zotero.Items.getByLibraryAndKey(libraryID, key);
+			let parent = item && item.parentItem;
+			if (!parent || this.pdfsFromItems([parent]).includes(item)) kept.push(recordKey);
+		}
+		this.state.pinned = kept;
+		this.state.version = 2;
+		await this.saveState();
 	},
 
 	/** Map of record key -> attachment for every PDF that belongs in a notebook. */
@@ -308,6 +361,7 @@ var NotebookSync = {
 		if (this._stopped) throw new NotebookError("Zotero is closing", { fatal: true });
 		this._setStatus("Checking…");
 		let result = { uploaded: 0, deleted: 0, renamed: 0, unchanged: 0, missing: 0, tooLarge: 0, processing: 0, heldDeletes: 0, errors: [] };
+		await this._dropOldTranslations();
 		let desired = await this._collectDesired();
 		if (!desired.size && !Object.keys(this.state.docs).length && !this.state.uploading) {
 			this._setStatus("Nothing selected to sync yet");
